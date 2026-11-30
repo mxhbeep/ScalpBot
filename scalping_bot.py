@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-# Scalping Bot : SCALP A et B actives sur six actifs.
-# SCALP A = ZALT 2H + Bias 1H + RCI 1H; B = Bias 2H + Bias 1H + CTX 15m + RCI 1H.
+# Scalping Bot : SCALP unique sur six actifs, plus CONTINUATION A/B.
 # Strategies actives avec routage Telegram separe.
 
 import json
@@ -30,7 +29,6 @@ CONFIG = {
     'NTFY_TOPIC': os.environ.get('NTFY_TOPIC', ''),
     'MIN_COOLDOWN': 1800,
     'ENABLE_SCALP': os.environ.get('ENABLE_SCALP', os.environ.get('ENABLE_SCALP_BTC', '1')) == '1',
-    'ENABLE_SCALP_BTC_15M': os.environ.get('ENABLE_SCALP_BTC_15M', '0') == '1',
     'ENABLE_SCALP_CONTINUATION': os.environ.get('ENABLE_SCALP_CONTINUATION', '1') == '1',
     'ENABLE_SCALP_CONTINUATION_B': os.environ.get('ENABLE_SCALP_CONTINUATION_B', '1') == '1',
     'SYMBOLS': {
@@ -584,44 +582,8 @@ def evaluate_scalp_continuation(symbol, price=0, event_id=None, rci15m_previous=
     return bool(notifications)
 
 
-def evaluate_scalp_btc_15m(symbol, price=0, event_id=None):
-    """Six actifs Scalp: confirmations 1H, RCI 15m, nouvelle zone Context 3m."""
-    if symbol not in SCALP_SYMBOLS:
-        return False
-    if not CONFIG.get('ENABLE_SCALP_BTC_15M', False) or not CONFIG.get('ENABLE_SCALP', True) or not SCALP_ENABLED:
-        return False
-    with STATE_LOCK:
-        init_symbol(symbol)
-        m = MOMENTUM_STATE[symbol]
-        direction = m.get('st_context_3m')
-        if direction not in ('buy', 'sell'):
-            return False
-        try:
-            rci5 = float(m.get('rci_15m_10'))
-        except (TypeError, ValueError):
-            return False
-        aligned = (
-            is_fresh(m.get('bias_1h_btc_ts'), 2 * 3600) and m.get('bias_1h_btc') == direction
-            and is_fresh(m.get('zalt_1h_btc_ts'), 2 * 3600) and m.get('zalt_1h_btc') == direction
-            and is_fresh(m.get('rci_15m_ts'), 30 * 60)
-            and ((direction == 'buy' and rci5 <= -75) or (direction == 'sell' and rci5 >= 75))
-            and is_fresh(m.get('st_context_3m_ts'), 10 * 60)
-        )
-        if not aligned or not should_send(symbol, f"scalp_btc_15m_{direction}", cooldown=1800, event_id=event_id):
-            return False
-    side = 'LONG' if direction == 'buy' else 'SHORT'
-    return send_telegram_with_buttons(
-        f"<b>[SCALP 3m - ENTREE]</b> {symbol}\n"
-        f"Direction: {side}\nPrice: ${format_price(price)}\n"
-        f"[OK] Bias 1H 21/55 et ZALT 1H 45/1.3: {direction.upper()}\n"
-        f"[OK] RCI court 15m extreme favorable: {rci5:.1f}\n"
-        "[TRIGGER] Nouvelle zone ST Context 3m alignee",
-        ntfy=False, symbol=symbol,
-    )
-
-
 def evaluate_scalp_core(symbol, price=0, event_id=None, trigger_label="state_refresh"):
-    """SCALP A/B: confirmations distinctes; entree CTX 5m + RCI 5m extreme."""
+    """SCALP: Bias 30m + Context 3m + RCI 5m; Context 5m en qualite."""
     if symbol not in SCALP_SYMBOLS or not CONFIG.get('ENABLE_SCALP', True):
         return False
 
@@ -633,91 +595,50 @@ def evaluate_scalp_core(symbol, price=0, event_id=None, trigger_label="state_ref
             return False
 
         for exp in ('buy', 'sell'):
-            direction = 'LONG' if exp == 'buy' else 'SHORT'
-            bias2h = m.get('bias_2h')
-            bias2h_ok = is_fresh(m.get('bias_2h_ts'), 6 * 3600) and bias2h == exp
-            bias1h = m.get('bias_1h_btc')
-            bias1h_ok = is_fresh(m.get('bias_1h_btc_ts'), 2 * 3600) and bias1h == exp
-            zalt2h = m.get('zalt_2h')
-            zalt2h_ok = is_fresh(m.get('zalt_2h_ts'), 6 * 3600) and zalt2h == exp
-            try:
-                rci1h = float(m.get('rci_1h_10'))
-            except (TypeError, ValueError):
-                rci1h = None
-            rci1h_ok = bool(
-                is_fresh(m.get('rci_1h_ts'), 3 * 3600) and rci1h is not None
-                and ((exp == 'buy' and rci1h <= -75) or (exp == 'sell' and rci1h >= 75))
-            )
+            bias = m.get('bias_30m')
+            ctx3m = m.get('st_context_3m')
             ctx5m = m.get('st_context_5m')
-            ctx5m_ok = is_fresh(m.get('st_context_5m_ts'), 20 * 60) and ctx5m == exp
-            ctx15m = m.get('st_context_15m')
-            ctx15m_ok = is_fresh(m.get('st_context_15m_ts'), 60 * 60) and ctx15m == exp
-            armed_a = bool(bias1h_ok and rci1h_ok and zalt2h_ok)
-            armed_b = bool(bias2h_ok and bias1h_ok and rci1h_ok and ctx15m_ok)
-            armed = armed_a or armed_b
-            route = 'A' if armed_a else 'B'
-            quality = bool(armed_a and ctx15m_ok)
             try:
                 rci5m = float(m.get('rci_5m_10'))
             except (TypeError, ValueError):
                 rci5m = None
-            rci5m_ok = bool(
-                is_fresh(m.get('rci_5m_ts'), 20 * 60) and rci5m is not None
-                and ((exp == 'buy' and rci5m <= -75) or (exp == 'sell' and rci5m >= 75))
+            aligned = bool(
+                is_fresh(m.get('bias_30m_ts'), 90 * 60) and bias == exp
+                and is_fresh(m.get('st_context_3m_ts'), 12 * 60) and ctx3m == exp
+                and is_fresh(m.get('rci_5m_ts'), 20 * 60) and rci5m is not None
+                and ((exp == 'buy' and rci5m < 0) or (exp == 'sell' and rci5m > 0))
             )
-
-            prep_dir = m.get('scalp_a_bias1h_prep_dir')
-            prep_b_dir = m.get('scalp_b_prep_dir')
-            quality_dir = m.get('scalp_quality_dir')
-            send_prep = (armed_a and prep_dir != exp) or (armed_b and prep_b_dir != exp)
-            send_quality = quality and quality_dir != exp and (
-                (armed_a and prep_dir == exp) or (armed_b and prep_b_dir == exp)
-            )
-            if armed_a and send_prep:
-                m['scalp_a_bias1h_prep_dir'] = exp
-            elif not armed_a and prep_dir == exp:
-                m['scalp_a_bias1h_prep_dir'] = None
-            if armed_b and send_prep:
-                m['scalp_b_prep_dir'] = exp
-            elif not armed_b and prep_b_dir == exp:
-                m['scalp_b_prep_dir'] = None
-            if quality:
-                m['scalp_quality_dir'] = exp
-            elif quality_dir == exp:
-                m['scalp_quality_dir'] = None
-
-            entry_ok = armed and ctx5m_ok and rci5m_ok and trigger_label != 'sync_state' and (
-                (armed_a and prep_dir == exp) or (armed_b and prep_b_dir == exp)
-            )
-            logger.info(
-                f"[SCALP CHECK] {symbol} {direction} src={trigger_label} "
-                f"bias1h={bias1h}/{bias1h_ok} bias2h={bias2h}/{bias2h_ok} zalt2h={zalt2h}/{zalt2h_ok} rci1h={rci1h}/{rci1h_ok} "
-                f"ctx5m={ctx5m}/{ctx5m_ok} ctx15m={ctx15m}/{ctx15m_ok} "
-                f"rci5m={rci5m}/{rci5m_ok} route={route} armed={armed} entry={entry_ok}"
-            )
-            if send_prep:
-                notifications.append(('prep', route, direction, bias1h, bias2h, zalt2h, rci1h, ctx5m, ctx15m, quality))
-            elif send_quality:
-                notifications.append(('quality', route, direction, bias1h, bias2h, zalt2h, rci1h, ctx5m, ctx15m, True))
-            if entry_ok and should_send(symbol, f"scalp_{exp}", event_id=event_id, cooldown=CONFIG['MIN_COOLDOWN']):
-                notifications.append(('entry', route, direction, bias1h, bias2h, zalt2h, rci1h, ctx5m, ctx15m, quality))
+            quality = bool(aligned and is_fresh(m.get('st_context_5m_ts'), 20 * 60) and ctx5m == exp)
+            sent_dir = m.get('scalp_simple_sent_dir')
+            quality_dir = m.get('scalp_simple_quality_dir')
+            if not aligned:
+                if sent_dir == exp:
+                    m['scalp_simple_sent_dir'] = None
+                if quality_dir == exp:
+                    m['scalp_simple_quality_dir'] = None
+                continue
+            if trigger_label != 'sync_state' and sent_dir != exp and should_send(
+                symbol, f"scalp_simple_{exp}", event_id=event_id, cooldown=CONFIG['MIN_COOLDOWN']
+            ):
+                m['scalp_simple_sent_dir'] = exp
+                m['scalp_simple_quality_dir'] = exp if quality else None
+                notifications.append(('entry', exp, bias, ctx3m, rci5m, quality))
+            elif trigger_label != 'sync_state' and quality and quality_dir != exp and sent_dir == exp:
+                m['scalp_simple_quality_dir'] = exp
+                notifications.append(('quality', exp, bias, ctx3m, rci5m, quality))
         persist_state()
 
-    for kind, route, direction, bias1h, bias2h, zalt2h, rci1h, ctx5m, ctx15m, quality in notifications:
-        emoji = "🟢" if direction == "LONG" else "🔴"
-        title = f'PREP SCALP {route}' if kind == 'prep' else f'QUALITE SCALP {route}' if kind == 'quality' else f'SCALP {route} - ENTREE'
-        expected = 'buy' if direction == 'LONG' else 'sell'
-        quality_line = f"\n[QUALITE] ST Context 15m: {ctx15m.upper()}" if route == 'A' and ctx15m == expected else ""
-        trigger_line = "\n[TRIGGER] RCI court 5m extreme favorable" if kind == 'entry' else "\n[ATTENTE] ST Context 5m aligne + RCI court 5m extreme favorable"
+    for kind, exp, bias, ctx3m, rci5m, quality in notifications:
+        direction = 'LONG' if exp == 'buy' else 'SHORT'
+        title = 'QUALITE SCALP' if kind == 'quality' else 'SCALP - QUALITE' if quality else 'SCALP - ENTREE'
         send_telegram_with_buttons(
-            f"{emoji} <b>{title} {direction}</b> {symbol}\n"
+            f"<b>[{title}] {direction}</b> {symbol}\n"
             "--------------------\n"
             f"Price: ${format_price(price)}\n"
-            + (f"[OK] Bias 1H 21/55: {bias1h.upper()}\n[OK] ZALT 2H 55/1.2: {zalt2h.upper()}\n" if route == 'A' else f"[OK] Bias 1H 21/55: {bias1h.upper()}\n[OK] Bias 2H 17/40: {bias2h.upper()}\n[OK] ST Context 15m: {ctx15m.upper()}\n")
-            +
-            f"[OK] RCI court 1H extreme favorable: {rci1h:.1f}\n"
-            f"{'[OK] ST Context 5m: ' + ctx5m.upper() if kind == 'entry' else '[ATTENTE] ST Context 5m'}"
-            f"{quality_line}{trigger_line}",
+            f"[OK] Bias 30m 21/55: {bias.upper()}\n"
+            f"[OK] ST Context 3m: {ctx3m.upper()}\n"
+            f"[OK] RCI court 5m du bon cote de zero: {rci5m:.1f}"
+            + ("\n[QUALITE] ST Context 5m aligne" if quality else ""),
             ntfy=False,
             symbol=symbol,
         )
@@ -754,7 +675,6 @@ def process_webhook(data):
     price = data.get('price', 0)
     event_id = data.get('event_id') or data.get('time') or str(time.time())
     rci30m_extreme_cross = None
-    new_btc_ctx3m_zone = False
     rci15m_previous = None
 
     tf_aliases = {
@@ -798,7 +718,6 @@ def process_webhook(data):
 
         if alert_type == 'st_context' and tf == '3m':
             ctx_parsed, ctx_raw = parse_st_context_value(val)
-            new_btc_ctx3m_zone = symbol in SCALP_SYMBOLS and ctx_parsed in ('buy', 'sell') and ctx_parsed != m.get('st_context_3m') and not data.get('sync', False)
             m['st_context_3m'] = ctx_parsed
             m['st_context_3m_ts'] = time.time()
             persist_state()
@@ -1026,14 +945,10 @@ def process_webhook(data):
             trigger=alert_type == 'rci' and tf == '15m' and not data.get('sync', False),
         )
 
-    if new_btc_ctx3m_zone:
-        evaluate_scalp_btc_15m(symbol, price=price, event_id=f"scalp_3m_{symbol}_{event_id}")
-
     if symbol in SCALP_SYMBOLS and (
-        (alert_type == 'st_context' and tf in ('5m', '15m'))
-        or (alert_type == 'bias' and tf in ('1h', '2h'))
-        or (alert_type == 'rci' and tf in ('1h', '5m'))
-        or (alert_type == 'zalt' and tf == '2h')
+        (alert_type == 'st_context' and tf in ('3m', '5m'))
+        or (alert_type == 'bias' and tf == '30m')
+        or (alert_type == 'rci' and tf == '5m')
     ):
         evaluate_scalp_core(
             symbol,
@@ -1207,27 +1122,20 @@ def debug_symbol():
     with STATE_LOCK:
         init_symbol(symbol)
         m = dict(MOMENTUM_STATE.get(symbol, {}))
-        bias1h = signal_debug_payload(m, 'bias_1h_btc', 2 * 3600)
-        bias2h = signal_debug_payload(m, 'bias_2h', 6 * 3600)
-        zalt2h = signal_debug_payload(m, 'zalt_2h', 6 * 3600)
-        ctx15m = signal_debug_payload(m, 'st_context_15m', 60 * 60)
+        bias30m = signal_debug_payload(m, 'bias_30m', 90 * 60)
+        ctx3m = signal_debug_payload(m, 'st_context_3m', 12 * 60)
         ctx5m = signal_debug_payload(m, 'st_context_5m', 20 * 60)
-        rci1h = {'fresh': is_fresh(m.get('rci_1h_ts'), 3 * 3600)}
+        rci5m = {'value': m.get('rci_5m_10'), 'fresh': is_fresh(m.get('rci_5m_ts'), 20 * 60)}
         checks = {}
         for exp in ('buy', 'sell'):
-            rci = m.get('rci_1h_10')
-            rci_ok = bool(rci1h['fresh'] and rci is not None and (
-                (exp == 'buy' and float(rci) <= -75) or (exp == 'sell' and float(rci) >= 75)
+            rci = rci5m['value']
+            rci_ok = bool(rci5m['fresh'] and rci is not None and (
+                (exp == 'buy' and float(rci) < 0) or (exp == 'sell' and float(rci) > 0)
             ))
-            bias1h_ok = bias1h['fresh'] and bias1h['value'] == exp
-            a_ok = bias1h_ok and rci_ok and zalt2h['fresh'] and zalt2h['value'] == exp
-            b_ok = bias1h_ok and rci_ok and bias2h['fresh'] and bias2h['value'] == exp and ctx15m['fresh'] and ctx15m['value'] == exp
             checks[exp] = {
                 'eligible': symbol in SCALP_SYMBOLS,
-                'prep_a_ok': bool(a_ok),
-                'prep_b_ok': bool(b_ok),
-                'entry_trigger': 'ST Context 5m aligne + RCI court 5m extreme favorable',
-                'ctx5m_ok': ctx5m['fresh'] and ctx5m['value'] == exp,
+                'entry_ok': bool(bias30m['fresh'] and bias30m['value'] == exp and ctx3m['fresh'] and ctx3m['value'] == exp and rci_ok),
+                'quality_ok': bool(ctx5m['fresh'] and ctx5m['value'] == exp),
             }
         return jsonify({
             'status': 'ok',
@@ -1239,12 +1147,10 @@ def debug_symbol():
                 'short': checks['sell'],
             },
             'signals': {
-                'st_context_15m': ctx15m,
+                'st_context_3m': ctx3m,
                 'st_context_5m': ctx5m,
-                'bias_2h': bias2h,
-                'bias_1h': bias1h,
-                'zalt_2h': zalt2h,
-                'rci_1h_10': rci,
+                'bias_30m': bias30m,
+                'rci_5m_10': rci5m,
             },
         })
 
@@ -1326,7 +1232,7 @@ def scalp_required_tv_signals():
     requirements = [
         {'label': 'RCI 5m (SCALP)', 'field': 'rci_5m_ts', 'max_age': 20 * 60, 'warmup': 45 * 60, 'symbols': sorted(SCALP_SYMBOLS)},
         {'label': 'ST Context 5m (SCALP)', 'field': 'st_context_5m_ts', 'max_age': 60 * 60, 'warmup': 60 * 60, 'symbols': sorted(SCALP_SYMBOLS)},
-        {'label': 'ST Context 15m (SCALP B / qualite A)', 'field': 'st_context_15m_ts', 'max_age': 60 * 60, 'warmup': 75 * 60, 'symbols': sorted(SCALP_SYMBOLS)},
+        {'label': 'ST Context 15m (CONTINUATION A/B)', 'field': 'st_context_15m_ts', 'max_age': 60 * 60, 'warmup': 75 * 60, 'symbols': sorted(SCALP_SYMBOLS)},
     ]
     return requirements
 
@@ -1467,9 +1373,8 @@ def startup():
         "<b>Scalping Bot demarre</b>\n"
         "--------------------\n"
         f"Assets: {len(CONFIG['SYMBOLS'])}\n"
-        "SCALP A (6 actifs): PREP ZALT 2H 55/1.2 + Bias 1H 21/55 + RCI 1H extreme\n"
-        "SCALP B: PREP Bias 2H + Bias 1H + CTX 15m + RCI 1H extreme\n"
-        "A/B: entree CTX 5m + RCI 5m extreme 21/1.0\n"
+        "SCALP (6 actifs): Bias 30m 21/55 + CTX 3m + RCI 5m du bon cote de zero\n"
+        "CTX 5m aligne: QUALITE non bloquante\n"
         f"{datetime.now(ZoneInfo('Asia/Shanghai')).strftime('%Y-%m-%d %H:%M (Shanghai)')}",
         ntfy=False,
     )
@@ -1480,7 +1385,7 @@ def startup():
             "<b>ScalpSecondaire connecte</b>\n"
             "--------------------\n"
             f"Watchlist PULSE: {len(PULSE_SCALP_SYMBOLS)} assets\n"
-            "SCALP A/B actives sur la liste automatique.",
+            "SCALP unique actif sur la liste automatique.",
             telegram=True,
             ntfy=False,
             telegram_channel='telegram_secondary_scalp',
