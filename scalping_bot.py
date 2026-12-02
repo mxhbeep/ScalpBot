@@ -598,6 +598,11 @@ def evaluate_scalp_core(symbol, price=0, event_id=None, trigger_label="state_ref
             bias = m.get('bias_30m')
             ctx3m = m.get('st_context_3m')
             ctx5m = m.get('st_context_5m')
+            ctx30m = m.get('st_context_30m')
+            ctx30m_opposed = bool(
+                is_fresh(m.get('st_context_30m_ts'), 90 * 60)
+                and ctx30m == ('sell' if exp == 'buy' else 'buy')
+            )
             try:
                 rci5m = float(m.get('rci_5m_10'))
             except (TypeError, ValueError):
@@ -607,6 +612,7 @@ def evaluate_scalp_core(symbol, price=0, event_id=None, trigger_label="state_ref
                 and is_fresh(m.get('st_context_3m_ts'), 12 * 60) and ctx3m == exp
                 and is_fresh(m.get('rci_5m_ts'), 20 * 60) and rci5m is not None
                 and ((exp == 'buy' and rci5m < 0) or (exp == 'sell' and rci5m > 0))
+                and not ctx30m_opposed
             )
             quality = bool(aligned and is_fresh(m.get('st_context_5m_ts'), 20 * 60) and ctx5m == exp)
             sent_dir = m.get('scalp_simple_sent_dir')
@@ -946,7 +952,7 @@ def process_webhook(data):
         )
 
     if symbol in SCALP_SYMBOLS and (
-        (alert_type == 'st_context' and tf in ('3m', '5m'))
+        (alert_type == 'st_context' and tf in ('3m', '5m', '30m'))
         or (alert_type == 'bias' and tf == '30m')
         or (alert_type == 'rci' and tf == '5m')
     ):
